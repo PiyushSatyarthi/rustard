@@ -19,8 +19,14 @@ A fast, multi-provider AI coding agent for the terminal, written in Rust and shi
   uses to find its way around big repos.
 - **Context compaction:** older messages are summarized automatically when the context fills
   up, and the originals stay in the history tree.
-- **Real tools:** read, write and edit files, search with gitignore awareness, run shell commands
-  with live output, and fetch web pages. Changes need your approval.
+- **Hands on the command line:**
+  - **A persistent shell.** `cd` carries over between commands, and PowerShell 7 is used when it's installed. The shell is non-interactive, with pagers and colour codes turned off.
+  - **Background jobs** for dev servers and watchers. The agent can read their logs, type into their stdin, and kill the whole process tree.
+  - **It knows your machine.** It sees your OS, your shell and its syntax, which tools are installed (git, node, python, cargo…), and the repo's git status.
+  - **Clean output.** Colour codes are removed, progress bars collapse to their final line, and long output keeps both its start and its end.
+  - **Destructive commands always ask**, even in auto mode. That covers things like `rm -rf /`, `git reset --hard`, force pushes, disk formatting and `curl | sh`.
+- **Plans its work:** a todo checklist like Claude Code's, shown live, with the current task in the spinner.
+- **Real tools:** read, write and edit files, search with gitignore awareness, and fetch web pages. Changes need your approval.
 - **History that branches:** sessions are saved per project in SQLite, with full-text search.
   You can rewind, branch and check out a branch, and file checkpoints let you undo the AI's edits.
 - **Built for UIs:** `rustard --json` exposes a JSON-lines protocol, so an IDE app, an editor

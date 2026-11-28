@@ -292,6 +292,7 @@ struct App {
     quit: bool,
     files: Option<Vec<String>>,
     tick: u64,
+    todos: Vec<crate::events::TodoItem>,
 }
 
 impl App {
@@ -335,6 +336,7 @@ impl App {
             quit: false,
             files: None,
             tick: 0,
+            todos: vec![],
         }
     }
 
@@ -517,6 +519,27 @@ impl App {
                     }
                 }
             }
+            Event::Todos { items } => {
+                self.flush_think(true);
+                self.flush_text(true);
+                let w = self.w();
+                let head = vec![("Update Todos".to_string(), Style::default().add_modifier(Modifier::BOLD))];
+                let l = wrap_segs(&head, w, &("⏺ ".into(), st(OK)), &("  ".into(), st(TEXT)));
+                self.commit(l);
+                for (i, t) in items.iter().enumerate() {
+                    let (mark, style) = match t.status.as_str() {
+                        "completed" => ("☒ ", st(DIM).add_modifier(Modifier::CROSSED_OUT)),
+                        "in_progress" => ("☐ ", Style::default().add_modifier(Modifier::BOLD)),
+                        _ => ("☐ ", st(TEXT)),
+                    };
+                    let first = if i == 0 { "  ⎿  " } else { "     " };
+                    let segs = vec![(mark.to_string(), st(if t.status == "completed" { OK } else { TEXT })), (t.content.clone(), style)];
+                    let l = wrap_segs(&segs, w, &(first.into(), st(DIM)), &("       ".into(), st(DIM)));
+                    self.commit(l);
+                }
+                self.blank();
+                self.todos = items;
+            }
             Event::FileDiff { id, path, added, removed, hunks } => {
                 if let Some(t) = self.tools.get_mut(&id) {
                     t.diff = Some((path, added, removed, hunks));
@@ -575,6 +598,9 @@ impl App {
     }
 
     fn commit_tool(&mut self, name: &str, t: Option<ToolView>, ok: bool, output: &str) {
+        if name == "todo_write" && ok {
+            return; // already shown as a checklist by the Todos event
+        }
         let w = self.w();
         let summary = t.as_ref().map(|t| t.summary.clone()).unwrap_or_default();
         let dot = st(if ok { OK } else { BAD });
@@ -641,6 +667,20 @@ impl App {
                 self.note(&format!("Found {n} {what}{more}"), SUBTLE);
             }
             "list_dir" => self.note(&format!("Listed {} entries", out_lines.len()), SUBTLE),
+            "shell_output" => {
+                let body: Vec<&str> = out_lines.iter().skip(1).copied().collect();
+                let head = out_lines.first().copied().unwrap_or("");
+                let tail: Vec<&str> = body.iter().rev().take(6).rev().copied().collect();
+                let mut text = head.to_string();
+                if !tail.is_empty() {
+                    text.push('\n');
+                    if body.len() > 6 {
+                        text.push_str(&format!("… +{} lines\n", body.len() - 6));
+                    }
+                    text.push_str(&tail.join("\n"));
+                }
+                self.note(&text, SUBTLE);
+            }
             "use_skill" => self.note(&format!("Loaded skill {summary}"), SUBTLE),
             _ => {
                 let first: String = out_lines.first().unwrap_or(&"").chars().take(200).collect();
@@ -771,8 +811,11 @@ fn live_lines(app: &App) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     if app.busy && app.approval.is_none() {
         let secs = app.turn_start.elapsed().as_secs();
         let tokens = if app.turn_tokens > 0 { format!(" · ↓ {} tokens", fmt_k(app.turn_tokens)) } else { String::new() };
+        let doing = app.todos.iter().find(|t| t.status == "in_progress").map(|t| t.content.clone());
+        let label = doing.unwrap_or_else(|| app.verb.to_string());
+        let label: String = label.chars().take(w.saturating_sub(40).max(10)).collect();
         out.push(Line::from(vec![
-            Span::styled(format!("{} {}… ", spinner(app.tick), app.verb), st(ORANGE)),
+            Span::styled(format!("{} {label}… ", spinner(app.tick)), st(ORANGE)),
             Span::styled(format!("({secs}s{tokens} · esc to interrupt)"), st(DIM)),
         ]));
     }

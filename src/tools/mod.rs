@@ -1,7 +1,7 @@
 mod fs;
 pub mod graph;
 mod search;
-mod shell;
+pub mod shell;
 mod web;
 
 use crate::events::Bus;
@@ -24,6 +24,7 @@ pub struct Ctx<'a> {
     pub call_id: &'a str,
     pub cancel: &'a CancellationToken,
     pub client: &'a reqwest::Client,
+    pub shell: &'a shell::ShellManager,
 }
 
 pub const MAX_OUTPUT: usize = 30_000;
@@ -88,16 +89,61 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run_shell",
-            description: if cfg!(windows) {
-                "Run a PowerShell command in the working directory (builds, tests, git, etc). Output streams live to the user. Non-interactive only."
-            } else {
-                "Run a bash command in the working directory (builds, tests, git, etc). Output streams live to the user. Non-interactive only."
-            },
+            description: "Run a shell command (the shell is named in the system prompt). The working directory persists between calls, so `cd` works. \
+stdin is closed: never run anything interactive (editors, pagers, REPLs, prompts). Pass flags like --yes or --no-input instead. \
+Output streams to the user live, and you get the exit code plus output (long output keeps its start and end). \
+For servers, watchers or anything long-running, set background=true and use shell_output, shell_input and shell_kill.",
             parameters: json!({"type":"object","properties":{
                 "command":{"type":"string"},
-                "timeout_sec":{"type":"integer","description":"Default 120, max 600"}},
+                "timeout_sec":{"type":"integer","description":"Foreground timeout, default 120, max 1800"},
+                "background":{"type":"boolean","description":"Start as a background job and return immediately with its id"},
+                "workdir":{"type":"string","description":"Run in this directory instead of the current one (does not change it)"}},
                 "required":["command"]}),
             needs_approval: true,
+        },
+        ToolDef {
+            name: "shell_output",
+            description: "Read new output from a background job since the last read, and see whether it's still running. Use wait_sec to wait for output, for example until a dev server prints its URL.",
+            parameters: json!({"type":"object","properties":{
+                "id":{"type":"integer"},
+                "wait_sec":{"type":"integer","description":"Wait up to this long for new output or exit (max 120)"},
+                "filter":{"type":"string","description":"Only return lines matching this regex"}},
+                "required":["id"]}),
+            needs_approval: false,
+        },
+        ToolDef {
+            name: "shell_input",
+            description: "Write text to a background job's stdin (a newline is appended unless newline=false). Use it to answer prompts from a program you started.",
+            parameters: json!({"type":"object","properties":{
+                "id":{"type":"integer"},
+                "text":{"type":"string"},
+                "newline":{"type":"boolean"}},
+                "required":["id","text"]}),
+            needs_approval: false,
+        },
+        ToolDef {
+            name: "shell_kill",
+            description: "Stop a background job and all of its child processes.",
+            parameters: json!({"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}),
+            needs_approval: false,
+        },
+        ToolDef {
+            name: "shell_list",
+            description: "Show the current working directory and all background jobs with their status.",
+            parameters: json!({"type":"object","properties":{}}),
+            needs_approval: false,
+        },
+        ToolDef {
+            name: "todo_write",
+            description: "Plan and track multi-step work as a checklist the user can see. Use it for any task with 3 or more steps. \
+Send the complete list every time. Keep exactly one item in_progress, and mark items completed as soon as they're done. Don't batch updates.",
+            parameters: json!({"type":"object","properties":{
+                "todos":{"type":"array","items":{"type":"object","properties":{
+                    "content":{"type":"string"},
+                    "status":{"type":"string","enum":["pending","in_progress","completed"]}},
+                    "required":["content","status"]}}},
+                "required":["todos"]}),
+            needs_approval: false,
         },
         ToolDef {
             name: "web_fetch",
@@ -132,6 +178,10 @@ pub async fn run(name: &str, args: &Value, ctx: &Ctx<'_>) -> Result<String> {
         "glob" => search::glob(ctx.cwd, args)?,
         "grep" => search::grep(ctx.cwd, args)?,
         "run_shell" => shell::run(args, ctx).await?,
+        "shell_output" => shell::output(args, ctx).await?,
+        "shell_input" => shell::input(args, ctx).await?,
+        "shell_kill" => shell::kill(args, ctx)?,
+        "shell_list" => shell::list(ctx)?,
         "web_fetch" => web::fetch(args, ctx).await?,
         "graphify" => {
             let cwd = ctx.cwd.to_path_buf();
@@ -191,7 +241,19 @@ pub fn summarize(name: &str, args: &Value) -> String {
             let p = s("path");
             if p.is_empty() { s("pattern") } else { format!("{} in {p}", s("pattern")) }
         }
-        "run_shell" => one_line(&s("command"), 100),
+        "run_shell" => {
+            let bg = if args.get("background").and_then(Value::as_bool).unwrap_or(false) { " &" } else { "" };
+            format!("{}{bg}", one_line(&s("command"), 100))
+        }
+        "shell_output" | "shell_kill" | "shell_input" => {
+            let id = args.get("id").and_then(Value::as_u64).map(|v| v.to_string()).unwrap_or_default();
+            if name == "shell_input" { format!("{id}: {}", one_line(&s("text"), 60)) } else { id }
+        }
+        "shell_list" => String::new(),
+        "todo_write" => {
+            let n = args.get("todos").and_then(Value::as_array).map_or(0, |a| a.len());
+            format!("{n} items")
+        }
         "web_fetch" => s("url"),
         "graphify" => {
             let q = s("query");
@@ -224,6 +286,11 @@ pub fn display_name(name: &str) -> &str {
             }
         }
         "web_fetch" => "Fetch",
+        "shell_output" => "ShellOutput",
+        "shell_input" => "ShellInput",
+        "shell_kill" => "KillShell",
+        "shell_list" => "Shells",
+        "todo_write" => "Update Todos",
         "graphify" => "Graph",
         "use_skill" => "Skill",
         other => other,
@@ -235,7 +302,19 @@ pub fn approval_text(name: &str, args: &Value, cwd: &Path) -> (String, String, V
     let summary = summarize(name, args);
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
-        "run_shell" => (summary, format!("$ {}", s("command")), vec![]),
+        "run_shell" => {
+            let mut d = format!("$ {}", s("command"));
+            if let Some(w) = args.get("workdir").and_then(Value::as_str) {
+                d.push_str(&format!("\n(in {w})"));
+            }
+            if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+                d.push_str("\n(runs in the background)");
+            }
+            if let Some(why) = shell::danger(s("command")) {
+                d = format!("⚠ Potentially destructive: {why}\n{d}");
+            }
+            (summary, d, vec![])
+        }
         "write_file" | "edit_file" => match propose(cwd, name, args) {
             Ok((_, before, after)) => {
                 let plan = crate::diff::Plan::new(before.as_deref().unwrap_or(""), &after);

@@ -72,6 +72,10 @@ pub enum Event {
         removed: usize,
         hunks: Vec<crate::diff::Hunk>,
     },
+    /// The agent's task checklist changed (todo_write).
+    Todos {
+        items: Vec<TodoItem>,
+    },
     Usage {
         input: u64,
         output: u64,
@@ -83,6 +87,13 @@ pub enum Event {
         msg: String,
     },
     Done,
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+pub struct TodoItem {
+    pub content: String,
+    /// "pending", "in_progress" or "completed"
+    pub status: String,
 }
 
 pub type Bus = broadcast::Sender<Event>;

@@ -2,6 +2,7 @@ mod agent;
 mod commands;
 mod config;
 mod diff;
+mod env;
 mod events;
 mod json_mode;
 mod message;

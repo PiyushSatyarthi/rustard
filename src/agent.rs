@@ -39,6 +39,10 @@ pub struct Agent {
     pub last_list: Vec<String>,
     /// Skills whose full instructions are included in every request (`/skill`, `/ponytail`).
     pub active_skills: Vec<String>,
+    /// Persistent shell state: working directory and background jobs.
+    pub shell: std::sync::Arc<tools::shell::ShellManager>,
+    /// The agent's current task checklist.
+    pub todos: Vec<crate::events::TodoItem>,
 }
 
 /// A tool call being assembled from streamed deltas.
@@ -221,6 +225,7 @@ impl Agent {
                 None
             }
         };
+        let cwd_for_shell = cwd.clone();
         Self {
             project: project_key(&cwd),
             cfg,
@@ -240,6 +245,8 @@ impl Agent {
             last_context: 0,
             last_list: vec![],
             active_skills: vec![],
+            shell: std::sync::Arc::new(tools::shell::ShellManager::new(cwd_for_shell)),
+            todos: vec![],
         }
     }
 
@@ -419,7 +426,10 @@ impl Agent {
     async fn run_inner(&mut self, cancel: &CancellationToken) -> Result<()> {
         let p = self.cfg.resolve(None)?;
         let defs = tools::defs();
-        let mut system = crate::prompt::system(&self.cwd, &p, &self.pinned, &self.active_skills);
+        let live = |a: &Self| (tools::shell::describe_cwd(&a.shell, &a.cwd), a.shell.running());
+        let (shell_cwd, jobs) = live(self);
+        let mut system =
+            crate::prompt::system(&self.cwd, &p, &self.pinned, &self.active_skills, &crate::prompt::Live { shell_cwd, jobs: &jobs });
         let thinking = (self.cfg.thinking && p.kind == "anthropic").then_some(self.cfg.thinking_budget);
 
         for step in 1..=self.cfg.max_steps {
@@ -429,7 +439,14 @@ impl Agent {
                 match self.compact(cancel).await {
                     Ok(m) => {
                         emit(&self.bus, Event::Log { msg: m });
-                        system = crate::prompt::system(&self.cwd, &p, &self.pinned, &self.active_skills);
+                        let (shell_cwd, jobs) = live(self);
+                        system = crate::prompt::system(
+                            &self.cwd,
+                            &p,
+                            &self.pinned,
+                            &self.active_skills,
+                            &crate::prompt::Live { shell_cwd, jobs: &jobs },
+                        );
                     }
                     Err(e) => emit(&self.bus, Event::Log { msg: format!("compaction failed: {e:#}") }),
                 }
@@ -514,9 +531,32 @@ impl Agent {
         let Some(def) = defs.iter().find(|d| d.name == call.name) else {
             return fail(&self.bus, format!("Error: unknown tool \"{}\"", call.name));
         };
+        if call.name == "todo_write" {
+            return match serde_json::from_value::<Vec<crate::events::TodoItem>>(args.get("todos").cloned().unwrap_or(json!([]))) {
+                Ok(items) => {
+                    let done = items.iter().filter(|t| t.status == "completed").count();
+                    let next = items
+                        .iter()
+                        .find(|t| t.status == "in_progress")
+                        .or_else(|| items.iter().find(|t| t.status == "pending"))
+                        .map(|t| t.content.clone());
+                    self.todos = items.clone();
+                    emit(&self.bus, Event::Todos { items });
+                    let out = match next {
+                        Some(t) => format!("Todo list updated ({done}/{} done). Continue with: {t}", self.todos.len()),
+                        None => format!("Todo list updated: all {} items done.", self.todos.len()),
+                    };
+                    emit(&self.bus, Event::ToolResult { id: call.id.clone(), name: call.name.clone(), ok: true, output: out.clone() });
+                    out
+                }
+                Err(e) => fail(&self.bus, format!("Error: todos must be a list of {{content, status}}: {e}")),
+            };
+        }
+        let danger =
+            if call.name == "run_shell" { args.get("command").and_then(Value::as_str).and_then(tools::shell::danger) } else { None };
         let file_change = matches!(call.name.as_str(), "write_file" | "edit_file");
         let mut partial: Option<(PathBuf, String, usize, usize)> = None; // (path, merged, accepted, total)
-        if def.needs_approval && !self.cfg.auto_approve && !self.always.contains(&call.name) {
+        if def.needs_approval && (danger.is_some() || (!self.cfg.auto_approve && !self.always.contains(&call.name))) {
             let (summary, detail, hunks) = tools::approval_text(&call.name, &args, &self.cwd);
             let rx = self.approvals.register(&call.id);
             emit(&self.bus, Event::ApprovalRequest { id: call.id.clone(), tool: call.name.clone(), summary, detail, hunks });
@@ -532,9 +572,10 @@ impl Agent {
                         "The user denied this action. Do not retry it; ask how to proceed or try a different approach.".into(),
                     );
                 }
-                Decision::Always => {
+                Decision::Always if danger.is_none() => {
                     self.always.insert(call.name.clone());
                 }
+                Decision::Always => {}
                 Decision::Allow => {}
             }
             if let (true, Some(sel)) = (file_change, ans.hunks) {
@@ -564,7 +605,7 @@ impl Agent {
                 )
             })
         } else {
-            let ctx = Ctx { cwd: &self.cwd, bus: &self.bus, call_id: &call.id, cancel, client: &self.client };
+            let ctx = Ctx { cwd: &self.cwd, bus: &self.bus, call_id: &call.id, cancel, client: &self.client, shell: &self.shell };
             tokio::select! {
                 r = tools::run(&call.name, &args, &ctx) => r,
                 _ = cancel.cancelled() => Err(anyhow!("interrupted")),

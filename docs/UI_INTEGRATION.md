@@ -53,13 +53,16 @@ All events are JSON objects with a `type` field.
 | `tool_output` | `id`, `chunk` | A live line of shell output from `run_shell`. |
 | `file_diff` | `id`, `path`, `added`, `removed`, `hunks` | A file was changed, and this is the diff of what was actually written. It's sent just before `tool_result`. Use it to show the change, as Claude Code does. |
 | `tool_result` | `id`, `name`, `ok`, `output` | The tool finished. After `write_file` or `edit_file`, reload that file from disk. |
+| `todos` | `items` (list of `{content, status}`, where status is `pending`, `in_progress` or `completed`) | The agent's task checklist changed. Show it as a checklist, and show the `in_progress` item as the current activity. |
 | `usage` | `input`, `output` | Token usage of the last model request. |
 | `log` | `msg` | Informational notice, such as "Interrupted." |
 | `error` | `msg` | The turn failed, for example with a provider error. Show it to the user. |
 | `done` | (none) | The turn is over and the agent is idle again. |
 
 The tools a model can call are `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`,
-`grep`, `run_shell`, `web_fetch`, `graphify` (a code knowledge graph) and `use_skill`. Only `write_file`, `edit_file` and `run_shell` ask for
+`grep`, `run_shell` (which can start background jobs), `shell_output`, `shell_input`, `shell_kill`,
+`shell_list`, `todo_write`, `web_fetch`, `graphify` (a code knowledge graph) and `use_skill`.
+Output from background jobs is only returned through `shell_output`. It is not streamed as `tool_output`. Only `write_file`, `edit_file` and `run_shell` ask for
 approval, and only when auto-approve is off.
 
 ---

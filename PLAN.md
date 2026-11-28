@@ -13,7 +13,8 @@ Status:
 - **Done:** M0, M1, M2 and M3 (hunk-by-hunk review), plus graphify (native, regex-based), ponytail mode, skills with a store, and context compaction.
 - **Main UI:** Claude Code-style inline terminal UI (`src/ui.rs`).
 - **Other frontends:** `--plain` and `--json` stay as they are. The IDE-style app is left to contributors (see `docs/UI_INTEGRATION.md`).
-- **Next:** tree-sitter for graphify, MCP client support, a todo/plan tool, sub-agents, and syntax highlighting in diffs.
+- **Command line:** a persistent shell (cd, pwsh or PowerShell 5.1, bash), background jobs (output, input, kill-tree), environment and git awareness, CLI guidance in the system prompt, always-confirm for destructive commands, and the todo_write tool.
+- **Next:** tree-sitter for graphify, MCP client support, sub-agents, and syntax highlighting in diffs.
 
 ---
 

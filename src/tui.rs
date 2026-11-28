@@ -460,6 +460,16 @@ impl App {
             Event::FileDiff { path, added, removed, .. } => {
                 self.log(format!("diff {path}: +{added} -{removed}"), st(Color::Green));
             }
+            Event::Todos { items } => {
+                for t in items {
+                    let mark = match t.status.as_str() {
+                        "completed" => "☒",
+                        "in_progress" => "◐",
+                        _ => "☐",
+                    };
+                    self.log(format!("{mark} {}", t.content), st(Color::Magenta));
+                }
+            }
             Event::Done => {
                 self.busy = false;
                 self.cancel = None;
