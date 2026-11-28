@@ -1,6 +1,7 @@
 mod agent;
 mod commands;
 mod config;
+mod diff;
 mod events;
 mod json_mode;
 mod message;
@@ -9,9 +10,11 @@ mod prompt;
 mod providers;
 mod repl;
 mod session;
+mod skills;
 mod stream;
 mod tools;
 mod tui;
+mod ui;
 
 use clap::Parser;
 use std::io::IsTerminal;
@@ -38,6 +41,9 @@ pub struct Args {
     /// Resume a session by id (prefix)
     #[arg(short, long)]
     pub resume: Option<String>,
+    /// Plain line-based chat (no live area), for simple terminals
+    #[arg(long)]
+    pub plain: bool,
     /// Experimental full-screen, IDE-style terminal UI (reference for UI contributors)
     #[arg(long)]
     pub tui: bool,
@@ -79,5 +85,11 @@ fn main() -> anyhow::Result<()> {
         return json_mode::run(shared);
     }
     let tty = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
-    if args.tui && tty { tui::run(shared) } else { repl::run(shared) }
+    if !tty || args.plain {
+        repl::run(shared)
+    } else if args.tui {
+        tui::run(shared)
+    } else {
+        ui::run(shared)
+    }
 }

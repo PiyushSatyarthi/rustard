@@ -39,7 +39,8 @@ pub fn write_file(cwd: &Path, args: &Value) -> Result<String> {
     Ok(format!("{} {} ({} lines)", if existed { "Overwrote" } else { "Created" }, rel(cwd, &path), content.lines().count()))
 }
 
-pub fn edit_file(cwd: &Path, args: &Value) -> Result<String> {
+/// Computes the edited content without writing it. Returns (path, before, after, replacements).
+fn plan_edit(cwd: &Path, args: &Value) -> Result<(std::path::PathBuf, String, String, usize)> {
     let path = resolve(cwd, str_arg(args, "path")?);
     let old = str_arg(args, "old_string")?;
     let new = str_arg(args, "new_string")?;
@@ -56,8 +57,29 @@ pub fn edit_file(cwd: &Path, args: &Value) -> Result<String> {
         bail!("old_string occurs {count} times in {}; add more context or set replace_all", rel(cwd, &path));
     }
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+    Ok((path, text, updated, count))
+}
+
+pub fn edit_file(cwd: &Path, args: &Value) -> Result<String> {
+    let (path, _, updated, count) = plan_edit(cwd, args)?;
     std::fs::write(&path, &updated)?;
     Ok(format!("Edited {} ({} replacement{})", rel(cwd, &path), count, if count == 1 { "" } else { "s" }))
+}
+
+/// What a write/edit call would do: (path, current content if any, proposed content).
+pub fn propose(cwd: &Path, name: &str, args: &Value) -> Result<(std::path::PathBuf, Option<String>, String)> {
+    match name {
+        "write_file" => {
+            let path = resolve(cwd, str_arg(args, "path")?);
+            let before = std::fs::read_to_string(&path).ok();
+            Ok((path, before, str_arg(args, "content")?.to_string()))
+        }
+        "edit_file" => {
+            let (path, before, after, _) = plan_edit(cwd, args)?;
+            Ok((path, Some(before), after))
+        }
+        _ => bail!("{name} does not change files"),
+    }
 }
 
 pub fn list_dir(cwd: &Path, args: &Value) -> Result<String> {

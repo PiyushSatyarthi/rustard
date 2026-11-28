@@ -48,9 +48,10 @@ All events are JSON objects with a `type` field.
 | `tool_start` | `id`, `name` | The model started emitting a tool call. Its arguments are still streaming. |
 | `code_stream` | `id`, `tool` (`"write"`\|`"edit"`), `path`, `delta`, `old` | **Live code typing.** For `write`, append `delta` to the file buffer for `path`. For `edit`, `old` arrives once (the text being replaced), and `delta`s build up the new text. Use this to animate an editor as the model types. Arrives *before* `tool_call`. |
 | `tool_call` | `id`, `name`, `summary`, `args` | The arguments are complete and parsed. `summary` is a short label, for example a file path or a command. |
-| `approval_request` | `id`, `tool`, `summary`, `detail` | The agent is **blocked** until you answer with an `approve` request. `detail` holds the diff or command preview: lines starting with `+ ` are additions and `- ` are removals. |
+| `approval_request` | `id`, `tool`, `summary`, `detail`, `hunks` | The agent is **blocked** until you answer with an `approve` request. `detail` is a plain-text preview: a unified diff or the command. For file changes, `hunks` is a list of `{header, lines}`, where each line starts with `' '` (context), `'-'` (removed) or `'+'` (added). Use it to let the user accept individual hunks. |
 | `approval_resolved` | `id`, `decision` (`allow`\|`deny`\|`always`) | Someone answered, either your UI or another frontend. Close your dialog. |
 | `tool_output` | `id`, `chunk` | A live line of shell output from `run_shell`. |
+| `file_diff` | `id`, `path`, `added`, `removed`, `hunks` | A file was changed, and this is the diff of what was actually written. It's sent just before `tool_result`. Use it to show the change, as Claude Code does. |
 | `tool_result` | `id`, `name`, `ok`, `output` | The tool finished. After `write_file` or `edit_file`, reload that file from disk. |
 | `usage` | `input`, `output` | Token usage of the last model request. |
 | `log` | `msg` | Informational notice, such as "Interrupted." |
@@ -58,7 +59,7 @@ All events are JSON objects with a `type` field.
 | `done` | (none) | The turn is over and the agent is idle again. |
 
 The tools a model can call are `read_file`, `write_file`, `edit_file`, `list_dir`, `glob`,
-`grep`, `run_shell` and `web_fetch`. Only `write_file`, `edit_file` and `run_shell` ask for
+`grep`, `run_shell`, `web_fetch`, `graphify` (a code knowledge graph) and `use_skill`. Only `write_file`, `edit_file` and `run_shell` ask for
 approval, and only when auto-approve is off.
 
 ---
@@ -91,13 +92,13 @@ Check `protocol` and refuse to run if it's newer than the version your UI suppor
 | Request | Reply | Notes |
 |---|---|---|
 | `{"type":"prompt","text":"fix the failing test"}` | stream of events ending in `done` | `@path` mentions in `text` attach files. Returns an `error` if a turn is already running. |
-| `{"type":"approve","id":"<id>","decision":"allow"}` | `approval_resolved` | `decision` is `allow`, `deny` or `always` (always = allow this tool for the rest of the session). |
+| `{"type":"approve","id":"<id>","decision":"allow"}` | `approval_resolved` | `decision` is `allow`, `deny` or `always` (always = allow this tool for the rest of the session). For file changes, add `"hunks":[true,false,…]`, one entry per hunk in the request, to apply only the hunks you accept. The model is told which were rejected. |
 | `{"type":"cancel"}` | `log` "Interrupted." then `done` | Stops the current turn, like Ctrl+C. |
 | `{"type":"state"}` | `state` (same shape as `ready`) | Use it for status bars: model, session, context meter, pinned files. |
 | `{"type":"providers"}` | `{"type":"providers","providers":[{"name","kind","model","has_key","current"}]}` | For a provider dropdown. |
 | `{"type":"models","provider":"groq"}` | `{"type":"models","provider","current","models":[ids]}` or `{"error"}` | A live list from the provider's API. `provider` is optional and defaults to the current one. |
 | `{"type":"set_model","provider":"deepseek","model":"deepseek-chat"}` | `state` | Switches provider and/or model. The conversation continues. |
-| `{"type":"command","line":"/sessions"}` | `{"type":"command_result","lines":[…],"refill":null,"quit":false}` | Runs any [slash command](../README.md#usage) (sessions, rewind, tree, checkout, pin, key…). `refill` is text to put back into the input box, for example after `/rewind`. |
+| `{"type":"command","line":"/sessions"}` | `{"type":"command_result","lines":[…],"refill":null,"submit":null,"quit":false}` | Runs any [slash command](../README.md#usage) (sessions, rewind, tree, checkout, pin, compact, skills, graphify, key…). `refill` is text to put back into the input box, for example after `/rewind`. `submit` is a prompt to send next, for example after `/<skill-name> task`. |
 | `{"type":"quit"}` | (process exits) | |
 
 `state`, `providers`, `models`, `set_model` and `command` need the agent to be idle. While a turn
@@ -170,6 +171,10 @@ The pieces you need are all in `src/`:
 
 Add a module, add a flag in `src/main.rs`, and dispatch to your `run(shared)`.
 
+[`src/ui.rs`](../src/ui.rs) is the default Claude Code–style inline UI. It uses a ratatui
+inline viewport: finished output is printed above with `insert_before`, and a live area stays
+pinned at the bottom.
+
 [`src/tui.rs`](../src/tui.rs) (`rustard --tui`) is a working **reference** for an IDE-style layout,
 built with ratatui. It has a file tree, context panel, chat, Code/Thoughts/Logs tabs, approval
 pop-ups and a status bar, and it has a render test using ratatui's `TestBackend`. Treat it as a
@@ -186,7 +191,7 @@ These are open for contributors. Open an issue to claim one:
       sending the current selection as context
 - [ ] **Web dashboard**: a small HTTP + SSE bridge exposing the same events as `--json`
 - [ ] **TUI polish**: syntax highlighting (syntect), mouse support, a session/branch browser
-- [ ] **Diff review UI**: per-hunk accept/reject. It needs a protocol extension, so discuss it in an issue first.
+- [ ] **Diff review UI**: render `approval_request.hunks` with accept/reject per hunk. The protocol already supports it.
 
 If your UI needs something the protocol doesn't offer, open an issue proposing the new request
 or event. Additions are backwards-compatible. A breaking change increases `protocol`.

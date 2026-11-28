@@ -434,7 +434,7 @@ impl App {
                     self.tree.rebuild();
                 }
             }
-            Event::ApprovalRequest { id, tool, summary, detail } => {
+            Event::ApprovalRequest { id, tool, summary, detail, .. } => {
                 self.approval = Some(Approval { id, tool, summary, detail });
             }
             Event::ApprovalResolved { id, decision } => {
@@ -456,6 +456,9 @@ impl App {
             Event::Error { msg } => {
                 self.log(format!("error: {msg}"), st(Color::Red));
                 self.chat.push(Item::Error(msg));
+            }
+            Event::FileDiff { path, added, removed, .. } => {
+                self.log(format!("diff {path}: +{added} -{removed}"), st(Color::Green));
             }
             Event::Done => {
                 self.busy = false;
@@ -1252,6 +1255,7 @@ mod tests {
             tool: "write_file".into(),
             summary: "hello.py".into(),
             detail: "+ print('hi')".into(),
+            hunks: vec![],
         });
         let s = screen(&mut app, 160, 40);
         assert!(s.contains("Allow write_file?"), "{s}");

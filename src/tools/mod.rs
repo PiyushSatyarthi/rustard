@@ -1,4 +1,5 @@
 mod fs;
+pub mod graph;
 mod search;
 mod shell;
 mod web;
@@ -104,6 +105,21 @@ pub fn defs() -> Vec<ToolDef> {
             parameters: json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}),
             needs_approval: false,
         },
+        ToolDef {
+            name: "graphify",
+            description: "Code knowledge graph of the project (files, symbols, imports). Use it to orient in a large or unfamiliar codebase before grepping around. action=build indexes the repo; report gives hubs, entry points, dependencies and a directory map; query finds files/symbols by name and shows what they import and what imports them.",
+            parameters: json!({"type":"object","properties":{
+                "action":{"type":"string","enum":["build","report","query"]},
+                "query":{"type":"string","description":"Name or path fragment, for action=query"}},
+                "required":["action"]}),
+            needs_approval: false,
+        },
+        ToolDef {
+            name: "use_skill",
+            description: "Load the full instructions of a skill listed in the system prompt, then follow them.",
+            parameters: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+            needs_approval: false,
+        },
     ]
 }
 
@@ -117,6 +133,13 @@ pub async fn run(name: &str, args: &Value, ctx: &Ctx<'_>) -> Result<String> {
         "grep" => search::grep(ctx.cwd, args)?,
         "run_shell" => shell::run(args, ctx).await?,
         "web_fetch" => web::fetch(args, ctx).await?,
+        "graphify" => {
+            let cwd = ctx.cwd.to_path_buf();
+            let action = str_arg(args, "action")?.to_string();
+            let q = args.get("query").and_then(Value::as_str).map(String::from);
+            tokio::task::spawn_blocking(move || graph::run(&cwd, &action, q.as_deref())).await??
+        }
+        "use_skill" => crate::skills::load_text(ctx.cwd, str_arg(args, "name")?)?,
         _ => bail!("unknown tool \"{name}\""),
     };
     Ok(truncate(&out, MAX_OUTPUT))
@@ -170,35 +193,61 @@ pub fn summarize(name: &str, args: &Value) -> String {
         }
         "run_shell" => one_line(&s("command"), 100),
         "web_fetch" => s("url"),
+        "graphify" => {
+            let q = s("query");
+            if q.is_empty() { s("action") } else { format!("{} {q}", s("action")) }
+        }
+        "use_skill" => s("name"),
         _ => one_line(&args.to_string(), 100),
     }
 }
 
-/// What the user sees when asked to approve a call: (summary, detail).
-pub fn approval_text(name: &str, args: &Value, cwd: &Path) -> (String, String) {
+/// Proposed file change for write/edit calls: (path, before, after).
+pub fn propose(cwd: &Path, name: &str, args: &Value) -> Result<(PathBuf, Option<String>, String)> {
+    fs::propose(cwd, name, args)
+}
+
+/// Claude-Code-style display name for a tool, e.g. `Write`, `Update`, `Bash`.
+pub fn display_name(name: &str) -> &str {
+    match name {
+        "read_file" => "Read",
+        "write_file" => "Write",
+        "edit_file" => "Update",
+        "list_dir" => "List",
+        "glob" => "Glob",
+        "grep" => "Search",
+        "run_shell" => {
+            if cfg!(windows) {
+                "PowerShell"
+            } else {
+                "Bash"
+            }
+        }
+        "web_fetch" => "Fetch",
+        "graphify" => "Graph",
+        "use_skill" => "Skill",
+        other => other,
+    }
+}
+
+/// What the user sees when asked to approve a call: (summary, detail, hunks).
+pub fn approval_text(name: &str, args: &Value, cwd: &Path) -> (String, String, Vec<crate::diff::Hunk>) {
     let summary = summarize(name, args);
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-    let cap = |text: &str, prefix: &str, n: usize| {
-        let lines: Vec<&str> = text.lines().collect();
-        let mut out: Vec<String> = lines.iter().take(n).map(|l| format!("{prefix}{l}")).collect();
-        if lines.len() > n {
-            out.push(format!("{prefix}… ({} more lines)", lines.len() - n));
-        }
-        out.join("\n")
-    };
-    let detail = match name {
-        "run_shell" => format!("$ {}", s("command")),
-        "write_file" => {
-            let path = resolve(cwd, s("path"));
-            let new_lines = s("content").lines().count();
-            let head = match std::fs::read_to_string(&path) {
-                Ok(old) => format!("overwrite ({} → {new_lines} lines)", old.lines().count()),
-                Err(_) => format!("new file ({new_lines} lines)"),
-            };
-            format!("{head}\n{}", cap(s("content"), "+ ", 25))
-        }
-        "edit_file" => format!("{}\n{}", cap(s("old_string"), "- ", 20), cap(s("new_string"), "+ ", 30)),
-        _ => String::new(),
-    };
-    (summary, detail)
+    match name {
+        "run_shell" => (summary, format!("$ {}", s("command")), vec![]),
+        "write_file" | "edit_file" => match propose(cwd, name, args) {
+            Ok((_, before, after)) => {
+                let plan = crate::diff::Plan::new(before.as_deref().unwrap_or(""), &after);
+                let hunks = plan.views(2);
+                let head = match &before {
+                    Some(b) => format!("{} lines → {} lines", b.lines().count(), after.lines().count()),
+                    None => format!("new file, {} lines", after.lines().count()),
+                };
+                (summary, format!("{head}\n{}", crate::diff::render(&hunks, 60)), hunks)
+            }
+            Err(e) => (summary, format!("(this change will fail: {e})"), vec![]),
+        },
+        _ => (summary, String::new(), vec![]),
+    }
 }

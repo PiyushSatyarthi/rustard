@@ -3,7 +3,7 @@ use std::path::Path;
 
 const PROJECT_FILES: [&str; 3] = ["RUSTARD.md", "AGENTS.md", "CLAUDE.md"];
 
-pub fn system(cwd: &Path, p: &Provider, pinned: &[std::path::PathBuf]) -> String {
+pub fn system(cwd: &Path, p: &Provider, pinned: &[std::path::PathBuf], active_skills: &[String]) -> String {
     let shell = if cfg!(windows) { "PowerShell" } else { "bash" };
     let mut s = format!(
         "You are Rustard, an autonomous AI coding agent running in the user's terminal on their own machine. \
@@ -35,6 +35,18 @@ You help with software engineering: reading, writing and editing code, running c
             let text: String = text.chars().take(20_000).collect();
             s.push_str(&format!("\n# Project instructions ({f})\n{text}\n"));
             break;
+        }
+    }
+    let skills = crate::skills::list(cwd);
+    if !skills.is_empty() {
+        s.push_str("\n# Skills\nSpecialised instructions you can load with the use_skill tool when a task matches:\n");
+        for sk in &skills {
+            s.push_str(&format!("- {}: {}\n", sk.name, sk.description));
+        }
+    }
+    for name in active_skills {
+        if let Some(sk) = skills.iter().find(|k| &k.name == name) {
+            s.push_str(&format!("\n# Active skill: {} (always follow these instructions)\n{}\n", sk.name, sk.body));
         }
     }
     if !pinned.is_empty() {

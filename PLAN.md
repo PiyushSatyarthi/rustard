@@ -10,9 +10,10 @@ It has:
 - VS Code integration
 
 Status:
-- **Done:** M0, M1 and M2. The agent, the providers, the tools, approvals, SQLite sessions, branching and checkpoints all work, and it has been tested live on Groq.
-- **UI direction changed.** The terminal is now a Claude Code-style inline chat, with arrow-key `/model` and `/provider` pickers. The IDE-style multi-pane UI goes to a separate app built by contributors on top of the `--json` protocol (see `docs/UI_INTEGRATION.md`). `src/tui.rs` (`--tui`) stays as a reference implementation.
-- **Next (core):** M3 (reviewing each change hunk by hunk), graphify, ponytail, and the skill store.
+- **Done:** M0, M1, M2 and M3 (hunk-by-hunk review), plus graphify (native, regex-based), ponytail mode, skills with a store, and context compaction.
+- **Main UI:** Claude Code-style inline terminal UI (`src/ui.rs`).
+- **Other frontends:** `--plain` and `--json` stay as they are. The IDE-style app is left to contributors (see `docs/UI_INTEGRATION.md`).
+- **Next:** tree-sitter for graphify, MCP client support, a todo/plan tool, sub-agents, and syntax highlighting in diffs.
 
 ---
 

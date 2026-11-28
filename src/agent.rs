@@ -1,5 +1,6 @@
 use crate::config::Config;
-use crate::events::{Approvals, Bus, Decision, Event, emit};
+use crate::diff;
+use crate::events::{Answer, Approvals, Bus, Decision, Event, emit};
 use crate::message::{Message, Role, ToolCall};
 use crate::providers::{self, Delta, Request};
 use crate::session::{SessionInfo, Store, new_id};
@@ -36,6 +37,8 @@ pub struct Agent {
     pub last_context: u64,
     /// Session ids from the last /sessions listing, for `/resume <n>`.
     pub last_list: Vec<String>,
+    /// Skills whose full instructions are included in every request (`/skill`, `/ponytail`).
+    pub active_skills: Vec<String>,
 }
 
 /// A tool call being assembled from streamed deltas.
@@ -236,6 +239,7 @@ impl Agent {
             usage: (0, 0),
             last_context: 0,
             last_list: vec![],
+            active_skills: vec![],
         }
     }
 
@@ -415,10 +419,21 @@ impl Agent {
     async fn run_inner(&mut self, cancel: &CancellationToken) -> Result<()> {
         let p = self.cfg.resolve(None)?;
         let defs = tools::defs();
-        let system = crate::prompt::system(&self.cwd, &p, &self.pinned);
+        let mut system = crate::prompt::system(&self.cwd, &p, &self.pinned, &self.active_skills);
         let thinking = (self.cfg.thinking && p.kind == "anthropic").then_some(self.cfg.thinking_budget);
 
         for step in 1..=self.cfg.max_steps {
+            let (used, window) = self.context_usage();
+            if used > window / 100 * 85 && self.history.iter().filter(|m| m.role == Role::User).count() >= 3 {
+                emit(&self.bus, Event::Log { msg: format!("Context is {}% full; compacting older messages…", used * 100 / window.max(1)) });
+                match self.compact(cancel).await {
+                    Ok(m) => {
+                        emit(&self.bus, Event::Log { msg: m });
+                        system = crate::prompt::system(&self.cwd, &p, &self.pinned, &self.active_skills);
+                    }
+                    Err(e) => emit(&self.bus, Event::Log { msg: format!("compaction failed: {e:#}") }),
+                }
+            }
             emit(&self.bus, Event::Step { step, provider: p.name.clone(), model: p.model.clone() });
             let mut turn = Turn::default();
             {
@@ -499,16 +514,18 @@ impl Agent {
         let Some(def) = defs.iter().find(|d| d.name == call.name) else {
             return fail(&self.bus, format!("Error: unknown tool \"{}\"", call.name));
         };
+        let file_change = matches!(call.name.as_str(), "write_file" | "edit_file");
+        let mut partial: Option<(PathBuf, String, usize, usize)> = None; // (path, merged, accepted, total)
         if def.needs_approval && !self.cfg.auto_approve && !self.always.contains(&call.name) {
-            let (summary, detail) = tools::approval_text(&call.name, &args, &self.cwd);
+            let (summary, detail, hunks) = tools::approval_text(&call.name, &args, &self.cwd);
             let rx = self.approvals.register(&call.id);
-            emit(&self.bus, Event::ApprovalRequest { id: call.id.clone(), tool: call.name.clone(), summary, detail });
-            let d = tokio::select! {
-                d = rx => d.unwrap_or(Decision::Deny),
-                _ = cancel.cancelled() => Decision::Deny,
+            emit(&self.bus, Event::ApprovalRequest { id: call.id.clone(), tool: call.name.clone(), summary, detail, hunks });
+            let ans = tokio::select! {
+                a = rx => a.unwrap_or(Answer { decision: Decision::Deny, hunks: None }),
+                _ = cancel.cancelled() => Answer { decision: Decision::Deny, hunks: None },
             };
-            emit(&self.bus, Event::ApprovalResolved { id: call.id.clone(), decision: d });
-            match d {
+            emit(&self.bus, Event::ApprovalResolved { id: call.id.clone(), decision: ans.decision });
+            match ans.decision {
                 Decision::Deny => {
                     return fail(
                         &self.bus,
@@ -520,18 +537,38 @@ impl Agent {
                 }
                 Decision::Allow => {}
             }
+            if let (true, Some(sel)) = (file_change, ans.hunks) {
+                let accepted = sel.iter().filter(|b| **b).count();
+                if accepted == 0 {
+                    return fail(&self.bus, "The user rejected every hunk of this change. Ask what they want instead.".into());
+                }
+                if accepted < sel.len()
+                    && let Ok((path, before, after)) = tools::propose(&self.cwd, &call.name, &args)
+                {
+                    let plan = diff::Plan::new(before.as_deref().unwrap_or(""), &after);
+                    partial = Some((path, plan.apply(&sel), accepted, sel.len()));
+                }
+            }
         }
-        let file_change = matches!(call.name.as_str(), "write_file" | "edit_file");
         let mut snapshot: Option<(PathBuf, Option<String>)> = None;
         if file_change && let Some(p) = args.get("path").and_then(Value::as_str) {
             let abs = tools::resolve(&self.cwd, p);
             let before = std::fs::read_to_string(&abs).ok();
             snapshot = Some((abs, before));
         }
-        let ctx = Ctx { cwd: &self.cwd, bus: &self.bus, call_id: &call.id, cancel, client: &self.client };
-        let r = tokio::select! {
-            r = tools::run(&call.name, &args, &ctx) => r,
-            _ = cancel.cancelled() => Err(anyhow!("interrupted")),
+        let r = if let Some((path, merged, accepted, total)) = &partial {
+            std::fs::write(path, merged).map_err(anyhow::Error::from).map(|_| {
+                format!(
+                    "The user applied only {accepted} of {total} hunks of your change to {}. The rejected hunks were NOT applied. The file now contains the user's selection; read it before editing it again.",
+                    tools::rel(&self.cwd, path)
+                )
+            })
+        } else {
+            let ctx = Ctx { cwd: &self.cwd, bus: &self.bus, call_id: &call.id, cancel, client: &self.client };
+            tokio::select! {
+                r = tools::run(&call.name, &args, &ctx) => r,
+                _ = cancel.cancelled() => Err(anyhow!("interrupted")),
+            }
         };
         match r {
             Ok(out) => {
@@ -540,6 +577,11 @@ impl Agent {
                     if let Some(st) = &self.store {
                         let _ = st.add_checkpoint(node, &abs, before.as_deref(), after.as_deref());
                     }
+                    let plan = diff::Plan::new(before.as_deref().unwrap_or(""), after.as_deref().unwrap_or(""));
+                    let hunks = plan.views(2);
+                    let added = hunks.iter().flat_map(|h| &h.lines).filter(|l| l.starts_with('+')).count();
+                    let removed = hunks.iter().flat_map(|h| &h.lines).filter(|l| l.starts_with('-')).count();
+                    emit(&self.bus, Event::FileDiff { id: call.id.clone(), path: tools::rel(&self.cwd, &abs), added, removed, hunks });
                     self.undo.push((abs, before));
                 }
                 emit(&self.bus, Event::ToolResult { id: call.id.clone(), name: call.name.clone(), ok: true, output: out.clone() });
@@ -547,6 +589,73 @@ impl Agent {
             }
             Err(e) => fail(&self.bus, format!("Error: {e:#}")),
         }
+    }
+
+    /// Summarizes everything before the last two user turns into one message. The original
+    /// messages stay in the session tree (the compacted conversation is a new branch).
+    pub async fn compact(&mut self, cancel: &CancellationToken) -> Result<String> {
+        let users: Vec<usize> = self.history.iter().enumerate().filter(|(_, m)| m.role == Role::User).map(|(i, _)| i).collect();
+        if users.len() < 3 {
+            bail!("not enough history to compact yet (need at least 3 turns)");
+        }
+        let keep_from = users[users.len() - 2];
+        let mut transcript = String::new();
+        for m in &self.history[..keep_from] {
+            match m.role {
+                Role::User => transcript.push_str(&format!("\n## User\n{}\n", m.content)),
+                Role::Assistant => {
+                    if !m.content.is_empty() {
+                        transcript.push_str(&format!("\n## Assistant\n{}\n", m.content));
+                    }
+                    for t in &m.tool_calls {
+                        transcript.push_str(&format!("[tool call] {}({})\n", t.name, tools::truncate(&t.arguments, 600)));
+                    }
+                }
+                Role::Tool => transcript.push_str(&format!("[tool result] {}\n", tools::truncate(&m.content, 1200))),
+                Role::System => {}
+            }
+        }
+        if transcript.len() > 150_000 {
+            let mut cut = transcript.len() - 150_000;
+            while !transcript.is_char_boundary(cut) {
+                cut += 1;
+            }
+            transcript = transcript[cut..].to_string();
+        }
+        let p = self.cfg.resolve(None)?;
+        let system = "You compress coding-agent conversations so the work can continue in a fresh context.";
+        let ask = vec![Message::user(format!(
+            "Summarize this conversation between a user and a coding agent so the agent can continue seamlessly. Include: the user's goals and preferences, decisions made, files created or changed (exact paths) and why, commands run and their outcomes, the current state, and open TODOs or unresolved errors. Be concise but don't drop details needed to continue.\n\n<conversation>{transcript}</conversation>"
+        ))];
+        let mut raw = String::new();
+        {
+            let mut on = |d: Delta| {
+                if let Delta::Text(t) = d {
+                    raw.push_str(&t);
+                }
+            };
+            let req = Request { system, messages: &ask, tools: &[], max_tokens: 4000, thinking: None };
+            tokio::select! {
+                r = providers::stream(&self.client, &p, req, &mut on) => r?,
+                _ = cancel.cancelled() => bail!("interrupted"),
+            }
+        }
+        let mut f = ThinkFilter::default();
+        let mut summary: String = f.feed(&raw).into_iter().chain(f.flush()).filter(|(t, _)| !t).map(|(_, s)| s).collect();
+        summary = summary.trim().to_string();
+        if summary.is_empty() {
+            bail!("the model returned an empty summary");
+        }
+        let kept: Vec<Message> = self.history[keep_from..].to_vec();
+        self.history.clear();
+        self.node_ids.clear();
+        self.record(Message::user(format!("[Summary of the earlier conversation, written when the context was compacted]\n\n{summary}")));
+        self.record(Message::assistant("Understood. I'll continue from this summary."));
+        for m in kept {
+            self.record(m);
+        }
+        self.last_context = 0;
+        Ok(format!("Compacted {keep_from} messages into a summary and kept the last 2 turns. The original messages are still in /tree."))
     }
 
     /// Every tool call must have a result, or providers reject the history.

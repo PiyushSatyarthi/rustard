@@ -5,7 +5,20 @@ A fast, multi-provider AI coding agent for the terminal, written in Rust and shi
 - **Any provider, one conversation:** Groq, DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter,
   Mistral, xAI, Together, Cerebras, Ollama, LM Studio, or any OpenAI-compatible URL. Switch
   mid-chat and the history carries over.
+- **Claude Code–style terminal UI:** the conversation scrolls normally, and a live area stays
+  pinned at the bottom. The live area shows the input box, what's running, a spinner with
+  elapsed time and tokens, `/` command and `@file` completion, approval dialogs and a footer
+  with the model and context usage.
 - **See it work:** reasoning and code stream live as the model types.
+- **Review changes hunk by hunk:** accept or reject each part of an edit separately. Every
+  applied change is shown as a diff.
+- **Skills and a skill store:** Claude-compatible `SKILL.md` skills. Bundled skills cover
+  minimal-code ("ponytail"), code review, commits, tests and explanations. You can install more
+  from GitHub, including the real graphify and ponytail.
+- **graphify built in:** a code knowledge graph of files, symbols and imports that the agent
+  uses to find its way around big repos.
+- **Context compaction:** older messages are summarized automatically when the context fills
+  up, and the originals stay in the history tree.
 - **Real tools:** read, write and edit files, search with gitignore awareness, run shell commands
   with live output, and fetch web pages. Changes need your approval.
 - **History that branches:** sessions are saved per project in SQLite, with full-text search.
@@ -44,14 +57,16 @@ rustard -r <id>              # resume a specific session
 rustard -p "explain src/"    # one-shot; add --auto to allow writes and shell
 rustard --provider deepseek --model deepseek-chat
 rustard --json               # machine protocol for external UIs
+rustard --plain              # simple line-by-line mode
 rustard --tui                # experimental full-screen IDE-style UI
 ```
 
 **In the chat:**
-- `@path/to/file` attaches a file to your message.
-- End a line with `\` to continue on a new line.
-- Ctrl+C stops the agent. Ctrl+D quits.
-- File writes, edits and shell commands ask before running: `y` (yes), `n` (no) or `a` (always for this tool).
+- Type `/` for the command menu and `@` to pick a file. Tab completes.
+- Shift+Enter (or ending a line with `\`) adds a new line. ↑ and ↓ move through your past prompts.
+- Esc interrupts the agent. Pressing Esc twice clears the input. Ctrl+C stops or clears, and pressed twice it exits.
+- Shift+Tab toggles auto-accept. `?` shows the shortcuts.
+- File writes, edits and shell commands ask first. You can answer yes, yes for the rest of the session, review each hunk, or no.
 
 ### Commands
 
@@ -65,6 +80,11 @@ rustard --tui                # experimental full-screen IDE-style UI
 | `/rewind [n] [--files]` | go back n turns. What you type next starts a new branch, and `--files` reverts file changes too |
 | `/tree`, `/checkout <id\|name>`, `/branch <name>` | list, switch and name branches |
 | `/pin <file>`, `/context` | keep a file in context every turn; show context usage |
+| `/compact` | summarize older messages to free up context |
+| `/skills`, `/skills store`, `/skills install <x>` | list, browse and install skills (a store name, owner/repo, or a git URL) |
+| `/skill <name>`, `/ponytail` | pin a skill on for every request; toggle minimal-code mode |
+| `/<skill-name> <task>` | run a task with that skill |
+| `/graphify [query]` | build the code graph, or query it for a file or symbol |
 | `/undo` | revert the last file change |
 | `/auto` | toggle auto-approve |
 | `/export` | save the conversation as Markdown |

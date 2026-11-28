@@ -22,7 +22,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
     Prompt { text: String },
-    Approve { id: String, decision: String },
+    Approve { id: String, decision: String, hunks: Option<Vec<bool>> },
     Cancel,
     Command { line: String },
     State,
@@ -111,13 +111,13 @@ pub fn run(s: Shared) -> Result<()> {
                 let full = expand_mentions(&text, &s.cwd);
                 s.rt.spawn(async move { agent.lock().await.run(full, token).await });
             }
-            Request::Approve { id, decision } => {
+            Request::Approve { id, decision, hunks } => {
                 let d = match decision.as_str() {
                     "allow" | "yes" | "y" => Decision::Allow,
                     "always" => Decision::Always,
                     _ => Decision::Deny,
                 };
-                if !s.approvals.resolve(&id, d) {
+                if !s.approvals.answer(&id, crate::events::Answer { decision: d, hunks }) {
                     send(&json!({ "type": "error", "msg": format!("no pending approval with id {id}") }));
                 }
             }
@@ -136,7 +136,9 @@ pub fn run(s: Shared) -> Result<()> {
                 let reply = match other {
                     Request::State => state(&a),
                     Request::Command { line } => match s.rt.block_on(crate::commands::run(&line, &mut a)) {
-                        Ok(o) => json!({ "type": "command_result", "lines": o.lines, "refill": o.refill, "quit": o.quit }),
+                        Ok(o) => {
+                            json!({ "type": "command_result", "lines": o.lines, "refill": o.refill, "submit": o.submit, "quit": o.quit })
+                        }
                         Err(e) => json!({ "type": "command_result", "error": format!("{e:#}") }),
                     },
                     Request::Providers => {

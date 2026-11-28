@@ -12,11 +12,13 @@ pub struct Outcome {
     pub quit: bool,
     /// Text to put back into the input box (e.g. the prompt that was rewound).
     pub refill: Option<String>,
+    /// A prompt the front-end should send to the agent (e.g. `/<skill> args`).
+    pub submit: Option<String>,
 }
 
 impl Outcome {
     fn lines(lines: Vec<String>) -> Self {
-        Self { lines, quit: false, refill: None }
+        Self { lines, quit: false, refill: None, submit: None }
     }
 }
 
@@ -34,6 +36,7 @@ Conversation & history
   /checkout <id|name>      switch to a branch (leaf id prefix or branch name)
   /branch <name>           name the current position
   /export [file]           export this conversation to Markdown
+  /compact                 summarize older messages to free context (originals stay in /tree)
 Providers & models
   /providers               list providers (✓ = key available)
   /provider <name>         switch provider; the conversation continues
@@ -45,6 +48,15 @@ Context & files
   /unpin <path|all>        remove pinned files
   /context                 show context usage and pinned files
   /undo                    revert the last file change
+  /graphify [query]        build the code graph, or query it (files, symbols, imports)
+Skills
+  /skills                  list installed skills (● = active)
+  /skills store            browse the skill store
+  /skills install <x>      install from the store, owner/repo, or a git URL
+  /skills remove <name>    uninstall a skill
+  /skill <name>            pin/unpin a skill into every request
+  /ponytail                toggle minimal-code mode
+  /<skill-name> [task]     run a task with that skill
 Settings
   /auto                    toggle auto-approve for writes and shell
   /thinking                toggle showing reasoning (REPL)
@@ -76,7 +88,7 @@ pub async fn run(line: &str, a: &mut Agent) -> Result<Outcome> {
     let mut out: Vec<String> = vec![];
     match cmd {
         "help" | "h" | "?" => out.extend(HELP.lines().map(String::from)),
-        "exit" | "quit" | "q" => return Ok(Outcome { lines: vec![], quit: true, refill: None }),
+        "exit" | "quit" | "q" => return Ok(Outcome { lines: vec![], quit: true, refill: None, submit: None }),
 
         // ----- sessions -----
         "new" | "clear" => {
@@ -165,7 +177,7 @@ pub async fn run(line: &str, a: &mut Agent) -> Result<Outcome> {
             let n = arg.split_whitespace().find_map(|w| w.parse().ok()).unwrap_or(1);
             let msg = a.rewind(n, files)?;
             let refill = msg.split("Rewound prompt was: \"").nth(1).map(|s| s.trim_end_matches('"').to_string());
-            return Ok(Outcome { lines: vec![msg], quit: false, refill });
+            return Ok(Outcome { lines: vec![msg], quit: false, refill, submit: None });
         }
         "tree" | "branches" => {
             let sid = a.session_id.clone().ok_or_else(|| anyhow::anyhow!("no saved session yet"))?;
@@ -318,6 +330,79 @@ pub async fn run(line: &str, a: &mut Agent) -> Result<Outcome> {
             }
         }
         "undo" => out.push(a.undo_last()?),
+        "compact" => {
+            let token = tokio_util::sync::CancellationToken::new();
+            out.push(a.compact(&token).await?);
+        }
+        "graphify" | "graph" => {
+            let cwd = a.cwd.clone();
+            let (action, q) = match arg {
+                "" | "build" => ("build", None),
+                "report" => ("report", None),
+                q => ("query", Some(q.trim_start_matches("query ").to_string())),
+            };
+            let text = tokio::task::spawn_blocking(move || crate::tools::graph::run(&cwd, action, q.as_deref())).await??;
+            out.extend(text.lines().take(60).map(String::from));
+        }
+        "skills" => {
+            let mut parts = arg.splitn(2, char::is_whitespace);
+            match (parts.next().unwrap_or(""), parts.next().map(str::trim)) {
+                ("store", _) | ("search", _) => {
+                    let installed: Vec<String> = crate::skills::list(&a.cwd).into_iter().map(|s| s.name).collect();
+                    out.push("Skill store (install with /skills install <name>):".into());
+                    for (name, desc, repo, _) in crate::skills::REGISTRY {
+                        let mark = if installed.iter().any(|n| n.eq_ignore_ascii_case(name)) { "✓" } else { " " };
+                        out.push(format!(" {mark} {name:<16} {desc}  ({repo})"));
+                    }
+                    out.push("Any GitHub repo with a SKILL.md works too: /skills install owner/repo".into());
+                }
+                ("install", Some(spec)) if !spec.is_empty() => {
+                    let spec = spec.to_string();
+                    let names = tokio::task::spawn_blocking(move || crate::skills::install(&spec)).await??;
+                    out.push(format!("✓ installed {}", names.join(", ")));
+                    out.push(
+                        "Activate one for every request with /skill <name>, or just ask; the agent loads skills when relevant.".into(),
+                    );
+                }
+                ("remove", Some(name)) | ("uninstall", Some(name)) if !name.is_empty() => {
+                    crate::skills::remove(name)?;
+                    a.active_skills.retain(|s| s != name);
+                    out.push(format!("✓ removed {name}"));
+                }
+                _ => {
+                    for s in crate::skills::list(&a.cwd) {
+                        let mark = if a.active_skills.contains(&s.name) { "●" } else { " " };
+                        out.push(format!(" {mark} {:<18} {}  [{}]", s.name, s.description, s.source));
+                    }
+                    out.push("/skill <name> toggles a skill · /skills store browses more".into());
+                }
+            }
+        }
+        "skill" => {
+            if arg.is_empty() {
+                out.push("usage: /skill <name>   (see /skills)".into());
+            } else if let Some(s) = crate::skills::get(&a.cwd, arg) {
+                if let Some(i) = a.active_skills.iter().position(|n| *n == s.name) {
+                    a.active_skills.remove(i);
+                    out.push(format!("✓ {} is off", s.name));
+                } else {
+                    out.push(format!("✓ {} is on for every request in this session", s.name));
+                    a.active_skills.push(s.name);
+                }
+            } else {
+                out.push(format!("no skill named \"{arg}\" (see /skills)"));
+            }
+        }
+        "ponytail" => {
+            let name = if crate::skills::get(&a.cwd, "ponytail").is_some() { "ponytail" } else { "ponytail-lite" };
+            if let Some(i) = a.active_skills.iter().position(|n| n.starts_with("ponytail")) {
+                a.active_skills.remove(i);
+                out.push("✓ ponytail mode off".into());
+            } else {
+                a.active_skills.push(name.to_string());
+                out.push(format!("✓ ponytail mode on ({name}): smallest correct change, no over-engineering"));
+            }
+        }
 
         // ----- settings -----
         "auto" => {
@@ -341,7 +426,15 @@ pub async fn run(line: &str, a: &mut Agent) -> Result<Outcome> {
         }
         "usage" => out.push(format!("{} in · {} out tokens this run", fmt_k(a.usage.0), fmt_k(a.usage.1))),
         "config" => out.push(config_path().display().to_string()),
-        _ => out.push(format!("unknown command /{cmd} (try /help)")),
+        _ => {
+            if let Some(skill) = crate::skills::get(&a.cwd, cmd) {
+                let task = if arg.is_empty() { "Apply it to the current context.".to_string() } else { arg.to_string() };
+                let mut o = Outcome::lines(vec![]);
+                o.submit = Some(format!("Use the \"{}\" skill (load it with use_skill first). Task: {task}", skill.name));
+                return Ok(o);
+            }
+            out.push(format!("unknown command /{cmd} (try /help)"))
+        }
     }
     Ok(Outcome::lines(out))
 }

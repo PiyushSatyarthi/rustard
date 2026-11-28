@@ -219,13 +219,17 @@ impl Renderer {
                 self.out(&format!("  {} {brief}\n", gray("⎿")));
                 self.mode = Mode::None;
             }
+            Event::FileDiff { path, added, removed, .. } => {
+                self.nl();
+                self.out(&format!("  {} {}\n", gray("⎿"), gray(&format!("{path}: +{added} -{removed}"))));
+            }
             Event::ApprovalRequest { tool, detail, .. } => {
                 self.nl();
                 if !detail.is_empty() {
                     for l in detail.lines().take(80) {
-                        let styled = if l.starts_with("+ ") {
+                        let styled = if l.starts_with('+') {
                             green(l)
-                        } else if l.starts_with("- ") {
+                        } else if l.starts_with('-') {
                             red(l)
                         } else {
                             l.to_string()

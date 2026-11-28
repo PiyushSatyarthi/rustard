@@ -51,15 +51,26 @@ pub enum Event {
         ok: bool,
         output: String,
     },
+    /// The agent is blocked until a front-end answers. For file changes, `hunks` lets the user
+    /// accept a subset of the change (see `Answer::hunks`).
     ApprovalRequest {
         id: String,
         tool: String,
         summary: String,
         detail: String,
+        hunks: Vec<crate::diff::Hunk>,
     },
     ApprovalResolved {
         id: String,
         decision: Decision,
+    },
+    /// A file was changed; the diff of what was actually written.
+    FileDiff {
+        id: String,
+        path: String,
+        added: usize,
+        removed: usize,
+        hunks: Vec<crate::diff::Hunk>,
     },
     Usage {
         input: u64,
@@ -92,19 +103,30 @@ pub enum Decision {
     Always,
 }
 
+/// A front-end's answer to an approval request. `hunks` (one bool per hunk) applies only part
+/// of a file change; `None` means all-or-nothing according to `decision`.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub decision: Decision,
+    pub hunks: Option<Vec<bool>>,
+}
+
 /// Pending approval requests. Any front-end (terminal, dashboard) may resolve them.
 #[derive(Clone, Default)]
-pub struct Approvals(Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>);
+pub struct Approvals(Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>);
 
 impl Approvals {
-    pub fn register(&self, id: &str) -> oneshot::Receiver<Decision> {
+    pub fn register(&self, id: &str) -> oneshot::Receiver<Answer> {
         let (tx, rx) = oneshot::channel();
         self.0.lock().unwrap().insert(id.to_string(), tx);
         rx
     }
     pub fn resolve(&self, id: &str, d: Decision) -> bool {
+        self.answer(id, Answer { decision: d, hunks: None })
+    }
+    pub fn answer(&self, id: &str, a: Answer) -> bool {
         match self.0.lock().unwrap().remove(id) {
-            Some(tx) => tx.send(d).is_ok(),
+            Some(tx) => tx.send(a).is_ok(),
             None => false,
         }
     }
